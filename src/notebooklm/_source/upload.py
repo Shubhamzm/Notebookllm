@@ -297,9 +297,17 @@ class SourceUploadPipeline(LoopBoundPrimitive):
         return resolve_transport_factory()
 
     def _authuser_query(self) -> str:
+        from .._env import ENTERPRISE_BASE_HOST, get_base_host
+
+        if get_base_host() == ENTERPRISE_BASE_HOST:
+            return authuser_query(self._auth.authuser, None)
         return authuser_query(self._auth.authuser, self._auth.account_email)
 
     def _authuser_header(self) -> str:
+        from .._env import ENTERPRISE_BASE_HOST, get_base_host
+
+        if get_base_host() == ENTERPRISE_BASE_HOST:
+            return format_authuser_value(self._auth.authuser, None)
         return format_authuser_value(self._auth.authuser, self._auth.account_email)
 
     def _live_cookies(self) -> httpx.Cookies:
@@ -312,6 +320,26 @@ class SourceUploadPipeline(LoopBoundPrimitive):
         if cookies is None:
             return httpx.Cookies()
         return cast(httpx.Cookies, cookies)
+
+    def _maybe_enterprise_authorization(self, origin: str) -> dict[str, str]:
+        """Return enterprise authorization header dict if enterprise host is active and SAPISID is found."""
+        from .._env import ENTERPRISE_BASE_HOST, get_base_host
+
+        if get_base_host() != ENTERPRISE_BASE_HOST:
+            return {}
+
+        sapisid_val = None
+        for cookie in self._live_cookies().jar:
+            if cookie.name == "SAPISID":
+                sapisid_val = cookie.value
+                break
+        if not sapisid_val:
+            return {}
+
+        from .._auth.cookies import generate_sapisid_hash
+
+        sapisid_hash = generate_sapisid_hash(sapisid_val, origin)
+        return {"authorization": f"SAPISIDHASH {sapisid_hash}"}
 
     def _on_loop_rebind(
         self,
@@ -412,12 +440,23 @@ class SourceUploadPipeline(LoopBoundPrimitive):
         content_type = _resolve_upload_content_type(file_path, mime_type)
         _validate_upload_file_supported(file_path, content_type)
         transient_error_types = _transient_error_types_for_upload(content_type)
+
+        from .._env import ENTERPRISE_BASE_HOST, get_base_host
+        is_enterprise = get_base_host() == ENTERPRISE_BASE_HOST
+
         async with self._drain.operation_scope(f"upload:{upload_index}"):
             upload_sem = self.get_upload_semaphore()
             upload_wait_start = monotonic()
             async with upload_sem:
                 if self._record_upload_queue_wait is not None:
                     self._record_upload_queue_wait(monotonic() - upload_wait_start)
+
+                baseline_ids = set()
+                if is_enterprise:
+                    try:
+                        baseline_ids = {src.id for src in await self.list_sources(notebook_id)}
+                    except Exception:
+                        pass
 
                 # ``open()`` and ``fstat()`` are synchronous syscalls. For
                 # network filesystems or deep directories they can block
@@ -455,6 +494,18 @@ class SourceUploadPipeline(LoopBoundPrimitive):
                         on_progress=on_progress,
                         total_bytes=file_size,
                     )
+
+                    if is_enterprise:
+                        try:
+                            sources = await self.list_sources(notebook_id)
+                        except Exception as exc:
+                            raise SourceAddError(filename, cause=exc, message=f"Failed to list sources: {exc}") from exc
+                        matches = [s for s in sources if s.title == filename and s.id not in baseline_ids] or [
+                            s for s in sources if s.title == filename
+                        ]
+                        if not matches:
+                            raise SourceAddError(filename, message="Could not resolve server-side registered source ID.")
+                        source_id = matches.pop().id
                 finally:
                     if not handed_off:
                         file_obj.close()
@@ -529,6 +580,39 @@ class SourceUploadPipeline(LoopBoundPrimitive):
         concurrent uploader added one) raises ``SourceAddError`` rather
         than guessing.
         """
+        from .._env import ENTERPRISE_BASE_HOST, get_base_host
+
+        if get_base_host() == ENTERPRISE_BASE_HOST:
+            import uuid
+
+            source_id = str(uuid.uuid4())
+            params = build_register_file_source_params(filename, notebook_id)
+            if rpc_call is None:
+                rpc_call = self._rpc.rpc_call
+
+            async def _ent_create() -> str:
+                await rpc_call(
+                    RPCMethod.ADD_SOURCE_FILE,
+                    params,
+                    source_path=(
+                        f"/notebook/{notebook_id}/sources/{source_id}"
+                    ),
+                    allow_null=True,
+                    disable_internal_retries=True,
+                )
+                return source_id
+
+            async def _ent_probe() -> str | None:
+                # Under Enterprise Mode, the source row is only listable after streaming upload is complete.
+                # So we return None on probe to force a safe, idempotent retry of _ent_create if needed.
+                return None
+
+            return await idempotent_create(
+                _ent_create,
+                _ent_probe,
+                label=f"sources.register_file_source_enterprise[{filename}]",
+            )
+
         params = build_register_file_source_params(filename, notebook_id)
         if rpc_call is None:
             rpc_call = self._rpc.rpc_call
@@ -801,13 +885,16 @@ class SourceUploadPipeline(LoopBoundPrimitive):
             authuser_header=self._authuser_header(),
         )
 
+        headers = dict(request.headers)
+        headers.update(self._maybe_enterprise_authorization(get_base_url()))
+
         async with self._client_factory()(
             timeout=self._resolve_upload_timeout(httpx.Timeout(10.0, read=60.0)),
             cookies=self._live_cookies(),
         ) as client:
             response = await client.post(
                 request.url,
-                headers=request.headers,
+                headers=headers,
                 content=request.body,
             )
             response.raise_for_status()
@@ -855,6 +942,8 @@ class SourceUploadPipeline(LoopBoundPrimitive):
                 "x-goog-upload-command": "upload, finalize",
                 "x-goog-upload-offset": "0",
             }
+
+            headers.update(self._maybe_enterprise_authorization(base_url))
             diag_name = filename or (path_fallback.name if path_fallback is not None else "<file>")
             logger.debug("Streaming upload to %s for %s", _redact_upload_url(upload_url), diag_name)
             if total_bytes is None and path_fallback is not None:
@@ -974,6 +1063,8 @@ class SourceUploadPipeline(LoopBoundPrimitive):
             "Referer": f"{base_url}/",
             "x-goog-upload-command": "cancel",
         }
+
+        headers.update(self._maybe_enterprise_authorization(base_url))
         try:
             upload_url = _validate_resumable_upload_url(upload_url)
             async with self._client_factory()(

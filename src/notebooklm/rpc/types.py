@@ -1,9 +1,13 @@
-"""RPC types and constants for NotebookLM API."""
-
 from enum import Enum
 from typing import Final
 
-from .._env import DEFAULT_BASE_URL, get_base_url
+from .._env import (
+    DEFAULT_BASE_URL,
+    ENTERPRISE_BASE_HOST,
+    get_base_host,
+    get_base_url,
+    get_notebooklm_region,
+)
 from .overrides import (
     _load_rpc_overrides as _load_rpc_overrides,
 )
@@ -34,17 +38,33 @@ UPLOAD_URL = f"{DEFAULT_BASE_URL}/upload/_/"
 
 def get_batchexecute_url() -> str:
     """Return the NotebookLM batchexecute endpoint for the configured host."""
-    return f"{get_base_url()}/_/LabsTailwindUi/data/batchexecute"
+    base_url = get_base_url()
+    if get_base_host() == ENTERPRISE_BASE_HOST:
+        region = get_notebooklm_region()
+        return f"{base_url}/{region}/_/CloudNotebookLmUi/data/batchexecute"
+    return f"{base_url}/_/LabsTailwindUi/data/batchexecute"
 
 
 def get_query_url() -> str:
     """Return the NotebookLM streamed chat endpoint for the configured host."""
-    return f"{get_base_url()}{_QUERY_ENDPOINT_PATH}"
+    base_url = get_base_url()
+    if get_base_host() == ENTERPRISE_BASE_HOST:
+        region = get_notebooklm_region()
+        service_path = (
+            "google.internal.labs.tailwind.orchestration.v1"
+            ".LabsTailwindOrchestrationService/GenerateFreeFormStreamed"
+        )
+        return f"{base_url}/{region}/_/CloudNotebookLmUi/data/{service_path}"
+    return f"{base_url}{_QUERY_ENDPOINT_PATH}"
 
 
 def get_upload_url() -> str:
     """Return the NotebookLM upload endpoint for the configured host."""
-    return f"{get_base_url()}/upload/_/"
+    base_url = get_base_url()
+    if get_base_host() == ENTERPRISE_BASE_HOST:
+        region = get_notebooklm_region()
+        return f"{base_url}/{region}/upload/_/"
+    return f"{base_url}/upload/_/"
 
 
 class RPCMethod(str, Enum):

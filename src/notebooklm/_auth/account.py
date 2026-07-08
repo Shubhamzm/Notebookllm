@@ -15,7 +15,7 @@ import httpx
 from filelock import FileLock
 
 from .._atomic_io import atomic_write_json
-from .._env import get_base_url
+from .._env import build_cloud_scoped_url
 from .._url_utils import is_google_auth_redirect
 from .paths import _storage_state_lock_path
 
@@ -124,8 +124,9 @@ async def _probe_authuser(client: httpx.AsyncClient, n: int) -> str | None:
     ``accounts.google.com`` links (account chooser, manage-account menu)
     that would fool ``contains_google_auth_redirect``.
     """
+    url = build_cloud_scoped_url(path="", authuser=n, include_authuser=True)
     response = await client.get(
-        f"{get_base_url()}/?{authuser_query(n)}",
+        url,
         headers={"User-Agent": _BROWSER_UA, "Accept": "text/html,*/*"},
     )
     if response.status_code != 200:
